@@ -1,0 +1,226 @@
+[
+  {
+    "id": "P-001",
+    "title": "Subscription billing for a fitness studio network",
+    "sector": "Fitness studios (sample client)",
+    "year": 2024,
+    "summary": "Member accounts with monthly and yearly plans, class booking and a billing back office for a chain of 14 studios.",
+    "capabilities": ["billing", "auth_sso", "booking", "notifications"],
+    "stack": ["FastAPI", "PostgreSQL", "React", "Stripe Billing"],
+    "highlights": [
+      {"text": "Plan upgrades and downgrades mid-cycle with proration handled by the payment provider, mirrored in our own ledger.", "caps": ["billing"]},
+      {"text": "Failed-payment dunning: three automatic retries, reminder emails, membership paused after 14 days without payment.", "caps": ["billing", "notifications"]},
+      {"text": "Idempotent webhook handling so a replayed event never charges or extends a membership twice.", "caps": ["billing"]},
+      {"text": "Class booking with waitlists that respects the member's plan limits.", "caps": ["booking", "auth_sso"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Retro notes", "anchor": "retro"},
+      {"label": "Estimate vs actual", "anchor": "estimate"}
+    ],
+    "effort": "≈ 620 h estimated, 690 h actual"
+  },
+  {
+    "id": "P-002",
+    "title": "B2B ordering portal with nightly ERP sync",
+    "sector": "Industrial wholesale (sample client)",
+    "year": 2023,
+    "summary": "Dealer portal for ordering spare parts with dealer-group pricing, synced nightly from the client's ERP; German and English.",
+    "capabilities": ["ecommerce", "erp_crm", "multilingual", "auth_sso"],
+    "stack": ["Django", "PostgreSQL", "React", "SAP Business One API"],
+    "highlights": [
+      {"text": "Price lists per dealer group imported nightly from the ERP with a diff report so sales sees what changed.", "caps": ["erp_crm", "ecommerce"]},
+      {"text": "Orders pushed back to the ERP with retry and a dead-letter queue when the ERP is offline.", "caps": ["erp_crm"]},
+      {"text": "Catalogue of 38,000 parts with search by part number, German and English content.", "caps": ["ecommerce", "multilingual"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Integration spec", "anchor": "spec"}
+    ],
+    "effort": "≈ 540 h"
+  },
+  {
+    "id": "P-003",
+    "title": "Appointment booking for a physiotherapy practice group",
+    "sector": "Healthcare practices (sample client)",
+    "year": 2024,
+    "summary": "Online booking across six practices with therapist calendars, SMS reminders and a mobile-friendly web app; EU-hosted for patient data.",
+    "capabilities": ["booking", "notifications", "gdpr", "mobile"],
+    "stack": ["FastAPI", "PostgreSQL", "React (PWA)", "Twilio"],
+    "highlights": [
+      {"text": "Therapist calendars with treatment-specific slot lengths and buffer times between appointments.", "caps": ["booking"]},
+      {"text": "SMS and email reminders 24 h before the appointment cut no-shows by about a third.", "caps": ["notifications", "booking"]},
+      {"text": "Patient data stored in an EU region, data-processing agreement and deletion workflow documented.", "caps": ["gdpr"]},
+      {"text": "Installable PWA instead of native apps, which kept the budget inside the client's range.", "caps": ["mobile"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Retro notes", "anchor": "retro"}
+    ],
+    "effort": "≈ 410 h"
+  },
+  {
+    "id": "P-004",
+    "title": "Help-centre AI assistant with cited answers",
+    "sector": "Software vendor (sample client)",
+    "year": 2025,
+    "summary": "Assistant that drafts support answers from 900 help articles, always cites the source article and says when the docs do not cover a question.",
+    "capabilities": ["ai_assistant", "cms", "analytics", "gdpr"],
+    "stack": ["FastAPI", "PostgreSQL + pgvector", "React", "Anthropic API"],
+    "highlights": [
+      {"text": "Every answer cites the help articles it used; when retrieval finds nothing relevant the assistant says so instead of guessing.", "caps": ["ai_assistant"]},
+      {"text": "Evaluation set of 120 real support questions with expected sources, re-run on every prompt change.", "caps": ["ai_assistant", "analytics"]},
+      {"text": "Articles re-indexed automatically when editors publish in the CMS.", "caps": ["cms", "ai_assistant"]},
+      {"text": "Runs in an EU region; conversation logs kept 30 days.", "caps": ["gdpr"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Evaluation report", "anchor": "eval"}
+    ],
+    "effort": "≈ 360 h"
+  },
+  {
+    "id": "P-005",
+    "title": "Invoice capture and approval workflow",
+    "sector": "Logistics (sample client)",
+    "year": 2023,
+    "summary": "PDF and scanned invoices read with OCR, matched to purchase orders and routed for approval before export to accounting.",
+    "capabilities": ["document_processing", "erp_crm", "analytics"],
+    "stack": ["Python", "PostgreSQL", "Vue", "OCR service"],
+    "highlights": [
+      {"text": "OCR extraction with a confidence threshold; anything below it goes to a human check queue.", "caps": ["document_processing"]},
+      {"text": "Approved invoices exported to the accounting system as a daily batch.", "caps": ["erp_crm"]},
+      {"text": "Dashboard of processing times and exception rates per supplier.", "caps": ["analytics"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"}
+    ],
+    "effort": "≈ 300 h"
+  },
+  {
+    "id": "P-006",
+    "title": "Billing migration to a new payment provider",
+    "sector": "B2B SaaS (sample client)",
+    "year": 2025,
+    "summary": "Moved 4,800 active subscriptions from a legacy setup to a new provider without double charges, including SEPA direct debit and VAT invoices.",
+    "capabilities": ["billing", "data_migration"],
+    "stack": ["Node.js", "PostgreSQL", "Mollie"],
+    "highlights": [
+      {"text": "Subscriptions migrated in batches with a dry-run report comparing every customer's next charge date and amount.", "caps": ["billing", "data_migration"]},
+      {"text": "Failed SEPA direct debits handled with automatic retry and a manual review list for finance.", "caps": ["billing"]},
+      {"text": "Invoices with VAT IDs and EU reverse charge for business customers.", "caps": ["billing"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Migration runbook", "anchor": "runbook"}
+    ],
+    "effort": "≈ 260 h"
+  },
+  {
+    "id": "P-007",
+    "title": "Multilingual marketing site on a headless CMS",
+    "sector": "Hospitality group (sample client)",
+    "year": 2022,
+    "summary": "Marketing site in five languages with editor workflows, consent management and EU hosting.",
+    "capabilities": ["cms", "multilingual", "gdpr"],
+    "stack": ["Next.js", "Headless CMS"],
+    "highlights": [
+      {"text": "Five languages with translation status per page so editors see what is missing before publishing.", "caps": ["multilingual", "cms"]},
+      {"text": "Cookie consent and analytics only after opt-in.", "caps": ["gdpr"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"}
+    ],
+    "effort": "≈ 220 h"
+  },
+  {
+    "id": "P-008",
+    "title": "Field-service mobile app with offline sync",
+    "sector": "Facility maintenance (sample client)",
+    "year": 2024,
+    "summary": "iOS and Android app for technicians: job lists, photos, signatures, works offline and syncs when back online.",
+    "capabilities": ["mobile", "notifications", "booking"],
+    "stack": ["React Native", "FastAPI", "PostgreSQL"],
+    "highlights": [
+      {"text": "Offline-first job list with conflict handling when two technicians edit the same job.", "caps": ["mobile"]},
+      {"text": "Push notifications when the dispatcher reassigns or reschedules a job.", "caps": ["notifications", "booking"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Retro notes", "anchor": "retro"}
+    ],
+    "effort": "≈ 580 h"
+  },
+  {
+    "id": "P-009",
+    "title": "Sales KPI dashboard on CRM data",
+    "sector": "Professional services (sample client)",
+    "year": 2024,
+    "summary": "Weekly pipeline and revenue dashboard built on CRM exports plus the finance system, with drill-down per region.",
+    "capabilities": ["analytics", "erp_crm"],
+    "stack": ["Python", "PostgreSQL", "React", "HubSpot API"],
+    "highlights": [
+      {"text": "Nightly sync from the CRM API into a reporting schema; numbers reconciled with finance once a month.", "caps": ["erp_crm", "analytics"]},
+      {"text": "KPI definitions agreed in a one-page glossary before any chart was built.", "caps": ["analytics"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"}
+    ],
+    "effort": "≈ 180 h"
+  },
+  {
+    "id": "P-010",
+    "title": "Ticketing marketplace for local event organisers",
+    "sector": "Events (sample client)",
+    "year": 2023,
+    "summary": "Organisers list events, buyers pay by card, the platform keeps a commission and pays out organisers weekly.",
+    "capabilities": ["marketplace", "ecommerce", "billing", "notifications"],
+    "stack": ["Django", "PostgreSQL", "Stripe Connect"],
+    "highlights": [
+      {"text": "Split payments with platform commission and weekly payouts to organisers.", "caps": ["marketplace", "billing"]},
+      {"text": "Organiser onboarding with identity checks before the first payout.", "caps": ["marketplace", "auth_sso"]},
+      {"text": "Ticket emails with QR codes and reminder the day before.", "caps": ["notifications", "ecommerce"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Retro notes", "anchor": "retro"}
+    ],
+    "effort": "≈ 700 h"
+  },
+  {
+    "id": "P-011",
+    "title": "Single sign-on and roles for an internal tools suite",
+    "sector": "Manufacturing (sample client)",
+    "year": 2022,
+    "summary": "One login across four internal tools via the company's identity provider, with role-based access and audit log.",
+    "capabilities": ["auth_sso", "gdpr"],
+    "stack": ["FastAPI", "PostgreSQL", "Azure AD (OIDC)"],
+    "highlights": [
+      {"text": "OIDC single sign-on with group-to-role mapping maintained by IT, not by developers.", "caps": ["auth_sso"]},
+      {"text": "Audit log of permission changes kept for 12 months.", "caps": ["auth_sso", "gdpr"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"}
+    ],
+    "effort": "≈ 150 h"
+  },
+  {
+    "id": "P-012",
+    "title": "Legacy database migration to PostgreSQL",
+    "sector": "Transport company (sample client)",
+    "year": 2023,
+    "summary": "Twelve years of operational data moved from an old desktop database to PostgreSQL, with reports rebuilt on top.",
+    "capabilities": ["data_migration", "analytics"],
+    "stack": ["Python", "PostgreSQL"],
+    "highlights": [
+      {"text": "Row counts and checksums compared table by table before the old system was switched off.", "caps": ["data_migration"]},
+      {"text": "Duplicate customers merged with a review list instead of automatic deletion.", "caps": ["data_migration"]},
+      {"text": "Monthly reports rebuilt as SQL views so the finance team could keep their spreadsheets.", "caps": ["analytics"]}
+    ],
+    "records": [
+      {"label": "Case study", "anchor": "case-study"},
+      {"label": "Migration runbook", "anchor": "runbook"}
+    ],
+    "effort": "≈ 240 h"
+  }
+]

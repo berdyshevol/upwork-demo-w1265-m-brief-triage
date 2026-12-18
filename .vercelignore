@@ -1,0 +1,10 @@
+node_modules
+.venv
+dist
+stub
+test-results
+playwright-report
+tests
+backend/tests
+.shot*.mjs
+*.png

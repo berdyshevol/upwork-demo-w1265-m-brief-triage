@@ -1,0 +1,13 @@
+node_modules
+.venv
+dist
+.vercel
+test-results
+playwright-report
+__pycache__
+*.pyc
+.pytest_cache
+.env
+.env.*
+.shot*.mjs
+stub
