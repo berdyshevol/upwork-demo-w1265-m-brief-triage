@@ -10,7 +10,7 @@ from fastapi import FastAPI, File, Header, HTTPException, Request, Response, Upl
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import db, importer, reviews, rules, runs, security
+from . import db, importer, llm, reviews, rules, runs, security
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -228,11 +228,19 @@ class RunIn(BaseModel):
 
 @app.post("/api/briefs/{external_id}/runs")
 def start_run(external_id: str, body: RunIn, request: Request,
-              x_anthropic_key: str | None = Header(default=None)) -> dict[str, Any]:
+              x_model_key: str | None = Header(default=None), x_anthropic_key: str | None = Header(default=None),
+              x_model_id: str | None = Header(default=None)) -> dict[str, Any]:
     ws = _workspace(request)
-    key = (x_anthropic_key or "").strip() or None
-    if key and (len(key) > 300 or not key.startswith("sk-ant-")):
-        raise HTTPException(400, "That does not look like an Anthropic API key.")
+    key = (x_model_key or x_anthropic_key or "").strip() or None  # X-Anthropic-Key: older clients
+    provider, model = "anthropic", None
+    if key:
+        provider = llm.detect_provider(key)
+        if provider is None:
+            raise HTTPException(400, "That does not look like an Anthropic (sk-ant-...) or OpenAI (sk-...) API key.")
+        try:
+            model = llm.resolve_model(provider, x_model_id)
+        except ValueError:
+            raise HTTPException(400, "Model id may only contain letters, digits, '.', '_', ':' and '-' (max 64).") from None
     with db.connect() as conn:
         with conn.transaction():
             brief = db.get_brief(conn, ws, external_id, lock=True)
@@ -241,13 +249,14 @@ def start_run(external_id: str, body: RunIn, request: Request,
             projects = db.list_projects(conn)
             try:
                 run = runs.start_run(conn, ws, brief, projects, engine_pref=body.engine, simulate_timeout=body.simulate_timeout,
-                                     retry_of=body.retry_of, byok=bool(key) and not body.simulate_timeout, ip=_ip(request))
+                                     retry_of=body.retry_of, byok=bool(key) and not body.simulate_timeout, ip=_ip(request),
+                                     byok_provider=provider, byok_model=model)
             except runs.QuotaExceeded as e:
                 raise HTTPException(429, str(e)) from e
         if run["status"] == "running" and (run["state"] or {}).get("phase") == "byok":
             # Committed above; the model loop runs with no transaction or row lock held.
             try:
-                outcome = runs.execute_byok(key, brief, projects)
+                outcome = runs.execute_byok(key, brief, projects, provider=provider, model=model)
             finally:
                 db.release_byok_lease(run["state"]["lease"])
             with conn.transaction():

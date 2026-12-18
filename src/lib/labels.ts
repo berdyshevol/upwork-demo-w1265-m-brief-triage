@@ -21,6 +21,6 @@ export const capLabel = (c: string) => CAP_LABELS[c] ?? c;
 
 export const ENGINE_LABELS: Record<string, string> = {
   "shared-model": "Model: shared Claude gateway",
-  byok: "Model: your Anthropic key",
+  byok: "Model: your own key (OpenAI / Anthropic)",
   rules: "Rules engine (deterministic fallback)",
 };

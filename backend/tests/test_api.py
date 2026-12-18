@@ -211,7 +211,7 @@ def test_byok_run_holds_no_transaction_during_the_model_call(client, monkeypatch
 
     from tests.conftest import TEST_DB
 
-    def fake_agent(key, brief, projects, deadline_s=50):
+    def fake_agent(key, brief, projects, deadline_s=50, **kw):
         assert key == "sk-ant-test-key"
         with psycopg.connect(TEST_DB, autocommit=True) as other:  # would block if the request still held the row lock
             other.execute("set lock_timeout = '1s'")
@@ -270,3 +270,36 @@ def test_global_quota_lock_is_not_held_during_the_gateway_call(client, monkeypat
     monkeypatch.setattr(llm, "gateway_create", create)
     run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}).json()
     assert run["engine"] == "shared-model" and run["state"]["job"] == "7"
+
+
+def test_openai_key_runs_the_openai_loop_with_the_chosen_model(client, monkeypatch):
+    seen = {}
+
+    def fake_agent(key, brief, projects, deadline_s=50, provider=None, model=None):
+        seen.update(key=key, provider=provider, model=model)
+        return {"requirements": [{"text": "billing", "capability": "billing"}],
+                "selection": {"matches": [{"project_id": "P-001", "explanation": "dunning"}], "no_match_reason": None, "open_questions": []},
+                "open_questions": [], "trace": []}
+
+    monkeypatch.setattr(llm, "run_byok_agent", fake_agent)
+    run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"},
+                      headers={"X-Model-Key": "sk-proj-test-key", "X-Model-Id": "gpt-5-mini"}).json()
+    assert seen == {"key": "sk-proj-test-key", "provider": "openai", "model": "gpt-5-mini"}
+    assert run["engine"] == "byok" and "OpenAI" in run["engine_note"] and "gpt-5-mini" in run["engine_note"]
+    assert "sk-proj-test-key" not in json.dumps(run)
+
+
+def test_byok_rejects_unknown_keys_and_bad_model_ids(client):
+    r = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Model-Key": "AIzaSy-not-supported"})
+    assert r.status_code == 400 and "OpenAI" in r.json()["detail"]
+    r = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"},
+                    headers={"X-Model-Key": "sk-proj-x", "X-Model-Id": "gpt 5 with spaces"})
+    assert r.status_code == 400
+
+
+def test_openai_provider_error_falls_back_with_a_provider_label(client, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("bad key")
+    monkeypatch.setattr(llm, "run_byok_agent", boom)
+    run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Model-Key": "sk-proj-x"}).json()
+    assert run["engine"] == "rules" and "Your OpenAI key call failed" in run["engine_note"]

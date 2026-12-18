@@ -25,7 +25,7 @@ React + TypeScript (Vite, Tailwind)  ──/api/*──►  FastAPI (backend/app
                                                       │
                                                       ├─ agent tools: search_projects(query), get_project(id)
                                                       └─ model: Claude via a shared text gateway (no key in this repo),
-                                                         or the visitor's own Anthropic key, or the rules engine
+                                                         or the visitor's own OpenAI / Anthropic key, or the rules engine
 ```
 
 - `backend/app/main.py`: HTTP API. `db.py`: schema + queries (psycopg 3). `importer.py`: CSV/REST validation.
@@ -33,7 +33,9 @@ React + TypeScript (Vite, Tailwind)  ──/api/*──►  FastAPI (backend/app
 - `backend/app/llm.py`: server-built prompts, strict output validators, gateway client, native tool-use loop (own key).
 - `backend/app/runs.py`: run state machine (running → done | failed), persisted in Postgres; retry = a new run that
   references the failed one. Reviewer questions live in `reviews`, separate from runs, so a failed run or a retry never
-  touches them; agent suggestions are merged in without overwriting anything the reviewer wrote or edited.
+  touches them; agent suggestions are merged in without overwriting anything the reviewer wrote or edited. In the
+  browser, edits are saved while typing (debounced) and a refresh after a run never overwrites a question that still
+  has unsaved changes (`src/lib/questions.ts` `mergeServerQuestions`).
 - Every browser gets its own sandbox (`workspace_id`) in the shared database; sandboxes are deleted after 7 days.
 
 ### How the model is used
@@ -41,7 +43,7 @@ React + TypeScript (Vite, Tailwind)  ──/api/*──►  FastAPI (backend/app
 | Engine | When | Who decides the tool calls |
 |---|---|---|
 | Shared model (Claude, no key) | default on the live demo | model plans the `search_projects` queries (call 1), the loop runs them and `get_project` on the top hits, model selects ≤ 3 and explains (call 2) |
-| Your Anthropic key | key pasted in the UI | native tool use: the model calls `search_projects` / `get_project` itself |
+| Your OpenAI or Anthropic key | key pasted in the UI (provider detected from `sk-` / `sk-ant-`) | native tool use (OpenAI function calling / Anthropic tool use): the model calls `search_projects` / `get_project` itself. Model id: optional field in the UI, else `BYOK_OPENAI_MODEL` / `BYOK_ANTHROPIC_MODEL`, else `gpt-5` / `claude-opus-5-5` |
 | Rules engine | gateway busy / not configured, or chosen | deterministic code; always labelled as such on the result |
 
 Safety: the browser only sends a brief id. Prompts are built on the server from stored, size-capped records; brief
@@ -66,7 +68,7 @@ npm run dev                                    # Vite on :5173, proxies /api
 
 Environment: `DATABASE_URL` (required), `DEMO_HANDLE_SECRET` (required, random, 16+ chars: signing key for the sandbox
 cookie / import key; missing or placeholder values fail closed), `COOKIE_SECURE=0` only for plain-http local runs,
-`DEMO_LLM_URL` (optional shared model gateway; unset = rules engine).
+`DEMO_LLM_URL` (optional shared model gateway; unset = rules engine), `BYOK_OPENAI_MODEL` / `BYOK_ANTHROPIC_MODEL` (optional default model ids for a visitor's own key).
 
 Abuse limits (counted in an append-only `usage_events` table, so deleting or resetting data never restores quota):
 shared-model calls per sandbox / per IP / globally per 10 minutes, runs per sandbox, resets per sandbox, new sandboxes

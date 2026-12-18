@@ -7,8 +7,8 @@ keeps it correct across serverless instances.
 Engines
 - "shared-model": extraction + query planning by the model (call 1), tools run
   by the agent loop, selection + explanations by the model (call 2).
-- "byok": the visitor's own Anthropic key, native tool-use loop (model calls
-  search_projects / get_project itself).
+- "byok": the visitor's own Anthropic or OpenAI key, native tool-use loop (model
+  calls search_projects / get_project itself).
 - "rules": deterministic fallback, always labelled as such in the UI.
 """
 from __future__ import annotations
@@ -84,6 +84,7 @@ def finish_with_rules(conn, run, brief, projects, note: str, prior_trace: list |
 
 def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any]], *, engine_pref: str,
               simulate_timeout: bool, retry_of: int | None, byok: bool = False, ip: str = "unknown",
+              byok_provider: str = "anthropic", byok_model: str | None = None,
               gateway_create: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     """Creates the run. A BYOK run is only inserted here (phase 'byok'); the caller commits, runs the model
     outside any transaction (execute_byok) and stores the outcome in a new transaction (complete_byok)."""
@@ -107,8 +108,11 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
         db.record_usage(conn, "byok_run", ws, ip)
         run = db.insert_run(conn, ws, brief, engine="byok", simulate_timeout=False, retry_of=retry_of)
         lease = db.add_byok_lease(conn, ws, run["id"], BYOK_DEADLINE_S + 30)
-        return db.update_run(conn, run["id"], state={"phase": "byok", "since": _now(), "lease": lease},
-                             engine_note=f"Your own Anthropic key, model {llm.BYOK_MODEL}, native tool use.")
+        model = byok_model or llm.resolve_model(byok_provider)
+        label = llm.BYOK_PROVIDER_LABELS[byok_provider]
+        return db.update_run(conn, run["id"], state={"phase": "byok", "since": _now(), "lease": lease,
+                                                     "provider": byok_provider, "model": model},
+                             engine_note=f"Your own {label} key, model {model}, native tool use.")
 
     base = gateway_base()
     use_model = engine_pref == "auto" and base is not None
@@ -130,10 +134,12 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
 
 
 def execute_byok(key: str, brief: dict[str, Any], projects: list[dict[str, Any]],
-                 runner: Callable[..., dict[str, Any]] | None = None) -> tuple[str, Any]:
+                 runner: Callable[..., dict[str, Any]] | None = None, provider: str = "anthropic",
+                 model: str | None = None) -> tuple[str, Any]:
     """Runs the model loop. Must be called OUTSIDE a database transaction. Never raises; never echoes the key."""
     try:
-        return "ok", (runner or llm.run_byok_agent)(key, brief, projects, deadline_s=BYOK_DEADLINE_S)
+        return "ok", (runner or llm.run_byok_agent)(key, brief, projects, deadline_s=BYOK_DEADLINE_S,
+                                                     provider=provider, model=model)
     except TimeoutError as e:
         return "timeout", str(e)
     except llm.BadModelOutput as e:
@@ -152,7 +158,8 @@ def complete_byok(conn, run: dict[str, Any], brief: dict[str, Any], projects: li
     if kind == "bad":
         return finish_with_rules(conn, run, brief, projects, f"Your model's answer was rejected ({out}); rules engine result shown.")
     if kind == "error":
-        return finish_with_rules(conn, run, brief, projects, f"Your Anthropic key call failed ({out}); rules engine result shown.")
+        label = llm.BYOK_PROVIDER_LABELS.get((run.get("state") or {}).get("provider", ""), "model provider")
+        return finish_with_rules(conn, run, brief, projects, f"Your {label} key call failed ({out}); rules engine result shown.")
     reqs = out["requirements"] or rules.extract_requirements(brief)
     matches = llm.decorate_matches(out["selection"]["matches"], projects, reqs)
     result = {"requirements": reqs, "matches": matches,

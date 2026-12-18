@@ -3,3 +3,4 @@ psycopg[binary]==3.2.9
 httpx==0.28.1
 python-multipart==0.0.20
 anthropic>=0.60,<2
+openai>=1.60,<3

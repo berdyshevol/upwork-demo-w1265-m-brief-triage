@@ -105,3 +105,116 @@ def test_byok_passes_remaining_time_as_each_call_timeout():
 
     llm.run_byok_agent("sk-ant-x", BRIEFS["BR-1001"], PROJECTS, create=fake_create, deadline_s=20)
     assert 0 < seen[0] <= 20
+
+
+def test_decorated_matches_have_one_chip_per_capability():
+    reqs = [{"text": "monthly plans", "capability": "billing"}, {"text": "card payments", "capability": "billing"},
+            {"text": "dunning", "capability": "billing"}, {"text": "class booking", "capability": "booking"}]
+    out = llm.decorate_matches([{"project_id": "P-001", "explanation": "x"}], PROJECTS, reqs)
+    assert out[0]["covered"] == ["billing", "booking"]
+
+
+def test_provider_is_detected_from_the_key_format():
+    assert llm.detect_provider("sk-ant-api03-abc") == "anthropic"
+    assert llm.detect_provider("sk-proj-abc") == "openai"
+    assert llm.detect_provider("sk-abc") == "openai"
+    assert llm.detect_provider("AIzaSyX") is None
+    assert llm.detect_provider("sk-ant-" + "x" * 400) is None
+    assert llm.detect_provider("sk-a b") is None
+
+
+def test_model_id_is_configurable_and_validated(monkeypatch):
+    monkeypatch.delenv("BYOK_OPENAI_MODEL", raising=False)
+    assert llm.resolve_model("openai") == llm.BYOK_DEFAULT_MODELS["openai"]
+    monkeypatch.setenv("BYOK_OPENAI_MODEL", "gpt-4.1-mini")
+    assert llm.resolve_model("openai") == "gpt-4.1-mini"
+    assert llm.resolve_model("openai", "gpt-5-mini") == "gpt-5-mini"  # per-run choice wins
+    assert llm.resolve_model("anthropic", "claude-sonnet-4-5") == "claude-sonnet-4-5"
+    for bad in ["gpt 5", "x" * 65, "../etc", "a\nb"]:
+        with pytest.raises(ValueError):
+            llm.resolve_model("openai", bad)
+
+
+def _oa_call(cid, name, args):
+    return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=args))
+
+
+def _oa_resp(content=None, calls=None):
+    return SimpleNamespace(choices=[SimpleNamespace(finish_reason="tool_calls" if calls else "stop",
+                                                    message=SimpleNamespace(content=content, tool_calls=calls))])
+
+
+def test_openai_loop_executes_only_the_two_tools_and_validates_the_answer():
+    calls = []
+    script = [
+        _oa_resp(calls=[_oa_call("c1", "search_projects", '{"query": "subscription billing"}')]),
+        _oa_resp(calls=[_oa_call("c2", "get_project", '{"id": "P-001"}'), _oa_call("c3", "delete_everything", "{}"),
+                        _oa_call("c4", "get_project", "not json")]),
+        _oa_resp(content=json.dumps({
+            "requirements": [{"text": "Subscription billing", "capability": "billing"}],
+            "matches": [{"project_id": "P-001", "explanation": "dunning"}, {"project_id": "P-006", "explanation": "not fetched"}],
+            "no_match_reason": None, "open_questions": ["Which payment provider?"]})),
+    ]
+
+    def fake_create(**kw):
+        calls.append(kw)
+        return script[len(calls) - 1]
+
+    out = llm.run_byok_agent("sk-proj-test", BRIEFS["BR-1001"], PROJECTS, create=fake_create, provider="openai", model="gpt-5-mini")
+    assert [t["name"] for t in out["trace"]] == ["search_projects", "get_project", "get_project"]
+    assert [m["project_id"] for m in out["selection"]["matches"]] == ["P-001"]  # P-006 was never fetched
+    assert out["open_questions"] == ["Which payment provider?"]
+    assert all(c["model"] == "gpt-5-mini" for c in calls)
+    assert {t["function"]["name"] for t in calls[0]["tools"]} == {"search_projects", "get_project"}
+    assert calls[0]["messages"][0]["role"] == "system"
+    tool_msgs = [m for m in calls[2]["messages"] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["c1", "c2", "c3", "c4"]
+    assert "unknown tool" in tool_msgs[2]["content"]
+    assert 0 < calls[0]["timeout"] <= 50
+
+
+def test_openai_loop_maps_sdk_timeouts_to_a_retryable_timeout():
+    class APITimeoutError(Exception):
+        pass
+
+    def fake_create(**kw):
+        raise APITimeoutError("slow")
+
+    with pytest.raises(TimeoutError):
+        llm.run_byok_agent("sk-proj-x", BRIEFS["BR-1001"], PROJECTS, create=fake_create, provider="openai")
+
+
+def test_mocked_sdks_get_the_visitor_key_no_retries_and_the_chosen_model(monkeypatch):
+    import sys
+    import types
+
+    seen = {}
+    final = json.dumps({"requirements": [], "matches": [], "no_match_reason": "nothing fits"})
+
+    class FakeOpenAI:
+        def __init__(self, api_key, max_retries):
+            seen["openai"] = (api_key, max_retries)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kw):
+            seen["openai_model"] = kw["model"]
+            return _oa_resp(content=final)
+
+    class FakeAnthropic:
+        def __init__(self, api_key, max_retries):
+            seen["anthropic"] = (api_key, max_retries)
+            self.messages = SimpleNamespace(create=self.create)
+
+        def create(self, **kw):
+            seen["anthropic_model"] = kw["model"]
+            seen["anthropic_extra"] = "extra_body" in kw
+            return SimpleNamespace(stop_reason="end_turn", content=[_block(type="text", text=final)])
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setitem(sys.modules, "anthropic", types.SimpleNamespace(Anthropic=FakeAnthropic))
+    a = llm.run_byok_agent("sk-proj-k1", BRIEFS["BR-1003"], PROJECTS, provider="openai", model="gpt-5-mini")
+    b = llm.run_byok_agent("sk-ant-k2", BRIEFS["BR-1003"], PROJECTS, provider="anthropic", model="claude-sonnet-4-5")
+    assert seen["openai"] == ("sk-proj-k1", 0) and seen["openai_model"] == "gpt-5-mini"
+    assert seen["anthropic"] == ("sk-ant-k2", 0) and seen["anthropic_model"] == "claude-sonnet-4-5"
+    assert seen["anthropic_extra"] is False  # effort hint only for the default model
+    assert a["selection"]["matches"] == [] == b["selection"]["matches"]

@@ -13,10 +13,17 @@ def new_id() -> str:
 
 
 def merge_questions(existing: list[dict[str, Any]], generated: list[str]) -> list[dict[str, Any]]:
-    """Keep every reviewer-written or reviewer-edited question; replace untouched agent suggestions."""
-    kept = [q for q in existing if q.get("origin") == "reviewer" or q.get("edited")]
-    seen = {q["text"].strip().casefold() for q in kept}
-    out = list(kept)
+    """Keep every reviewer-written or reviewer-edited question; replace untouched agent suggestions.
+    An untouched suggestion the agent makes again keeps its id and position, so a re-run or retry does not
+    reshuffle the list the reviewer is looking at."""
+    regenerated = {t.strip().casefold() for t in generated if t.strip()}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for q in existing:
+        key = q["text"].strip().casefold()
+        if q.get("origin") == "reviewer" or q.get("edited") or (key in regenerated and key not in seen):
+            out.append(q)
+            seen.add(key)
     for text in generated:
         key = text.strip().casefold()
         if key and key not in seen:

@@ -17,3 +17,12 @@ def test_merge_keeps_reviewer_and_edited_questions_and_replaces_untouched_agent_
 def test_clean_questions_drops_empty_and_caps():
     out = clean_questions([{"text": "  "}, {"text": "x" * 999, "origin": "reviewer"}, "junk"])
     assert len(out) == 1 and len(out[0]["text"]) == 300 and out[0]["origin"] == "reviewer"
+
+
+def test_rerun_keeps_order_and_ids_of_repeated_suggestions():
+    existing = [{"id": "a", "text": "Which ERP?", "origin": "agent", "edited": False},
+                {"id": "b", "text": "Old suggestion", "origin": "agent", "edited": False},
+                {"id": "c", "text": "Which dealer groups exist?", "origin": "reviewer", "edited": False}]
+    out = merge_questions(existing, ["Which ERP?", "Brand new"])
+    assert [q["id"] for q in out[:2]] == ["a", "c"]
+    assert [q["text"] for q in out] == ["Which ERP?", "Which dealer groups exist?", "Brand new"]

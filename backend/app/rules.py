@@ -230,9 +230,20 @@ def record_links(p: Project) -> list[dict[str, str]]:
 # --------------------------------------------------------------------------- rules-based agent
 
 MAX_MATCHES = 3
-MIN_MATCH_SCORE = 5
+MIN_MATCH_SCORE = 6
+# A secondary match must be at least this share of the best match's score.
+MIN_RELATIVE_SCORE = 0.5
+# A capability the brief names with fewer distinct keywords than this is an incidental mention
+# ("dealers see their invoices"), not a requirement a past project can be evidence for on its own.
+STRONG_CAP_HITS = 2
 # Capabilities almost every project has; matching only on these is not evidence.
 GENERIC_CAPS = {"auth_sso", "notifications", "gdpr"}
+
+
+def is_real_overlap(covered: set[str], strong_caps: set[str]) -> bool:
+    """Evidence needs a substantive (non-generic) capability that the brief really asks for, i.e. names with
+    at least STRONG_CAP_HITS distinct keywords. Overlap on generic or incidental mentions is not evidence."""
+    return bool((covered - GENERIC_CAPS) & strong_caps)
 
 
 def plan_queries(brief: dict[str, Any], requirements: list[dict[str, str]]) -> list[str]:
@@ -255,6 +266,7 @@ def run_rules_agent(brief: dict[str, Any], projects: list[Project]) -> dict[str,
     """Plan -> search_projects per requirement -> get_project for top candidates -> select <= 3 or none."""
     trace: list[dict[str, Any]] = []
     requirements = extract_requirements(brief)
+    strong_caps = {k for k, hits in capabilities_in(brief_text(brief)).items() if len(hits) >= STRONG_CAP_HITS}
     trace.append({"kind": "step", "name": "extract_requirements", "by": "rules engine",
                   "args": {"brief": brief.get("external_id")},
                   "result": f"{len(requirements)} requirement(s): " + ", ".join(r["capability"] for r in requirements)})
@@ -272,25 +284,28 @@ def run_rules_agent(brief: dict[str, Any], projects: list[Project]) -> dict[str,
 
     ranked = sorted(agg.items(), key=lambda kv: (-len(kv[1]["covered"]), -kv[1]["score"], kv[0]))
     candidates = [(pid, a) for pid, a in ranked if a["covered"]][:4]
-    matches = []
+    eligible = []
     for pid, a in candidates:
         p = get_project(projects, pid)
         trace.append({"kind": "tool", "name": "get_project", "by": "rules engine", "args": {"id": pid},
                       "result": p["title"] if p else "not found"})
-        if not p or a["score"] < MIN_MATCH_SCORE or len(matches) >= MAX_MATCHES:
-            continue
-        if not (a["covered"] - GENERIC_CAPS):
+        if p and a["score"] >= MIN_MATCH_SCORE and is_real_overlap(a["covered"], strong_caps):
+            eligible.append((p, a))
+    best = max((a["score"] for _, a in eligible), default=0)
+    matches = []
+    for p, a in eligible:
+        if a["score"] < MIN_RELATIVE_SCORE * best or len(matches) >= MAX_MATCHES:
             continue
         covered = [c for c in brief_caps if c in a["covered"]]
-        matches.append({"project_id": pid, "title": p["title"], "score": a["score"],
+        matches.append({"project_id": p["id"], "title": p["title"], "score": a["score"],
                         "covered": covered, "explanation": explain_match(p, covered), "records": record_links(p)})
 
     no_match_reason = None
     if not matches:
         closest = ranked[0][0] if ranked else None
         no_match_reason = ("No relevant past project. " +
-                           (f"The closest search hit ({closest}) only overlaps on generic words, so it is not "
-                            "offered as evidence." if closest else "No search returned a project above the threshold."))
+                           (f"The closest search hit ({closest}) only overlaps on generic or incidental "
+                            "requirements, so it is not offered as evidence." if closest else "No search returned a project above the threshold."))
     return {
         "requirements": requirements,
         "matches": matches,

@@ -166,9 +166,12 @@ export const api = {
   },
   importRest: (body: unknown, key: string) => call<ImportReport>("/api/briefs", json(body, "POST", { "X-Import-Key": key })),
   saveReview: (id: string, review: Pick<Review, "decision" | "questions" | "note">) =>
-    call<Review>(`/api/briefs/${encodeURIComponent(id)}/review`, json(review, "PUT")),
-  startRun: (id: string, opts: { engine: "auto" | "rules"; simulate_timeout: boolean; retry_of?: number | null }, byokKey?: string) =>
-    call<Run>(`/api/briefs/${encodeURIComponent(id)}/runs`, json(opts, "POST", byokKey ? { "X-Anthropic-Key": byokKey } : {})),
+    // keepalive: a save started while the tab closes still reaches the server
+    call<Review>(`/api/briefs/${encodeURIComponent(id)}/review`, { ...json(review, "PUT"), keepalive: true }),
+  startRun: (id: string, opts: { engine: "auto" | "rules"; simulate_timeout: boolean; retry_of?: number | null }, byok?: { key: string; model?: string }) =>
+    call<Run>(`/api/briefs/${encodeURIComponent(id)}/runs`, json(opts, "POST", byok?.key
+      ? { "X-Model-Key": byok.key, ...(byok.model ? { "X-Model-Id": byok.model } : {}) }
+      : {})),
   advance: (runId: number) => call<Run>(`/api/runs/${runId}/advance`, { method: "POST" }),
   projects: () => call<Project[]>("/api/projects"),
 };

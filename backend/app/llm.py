@@ -1,4 +1,4 @@
-"""Model access: the shared text gateway (no key) and optional bring-your-own Anthropic key.
+"""Model access: the shared text gateway (no key) and an optional bring-your-own Anthropic or OpenAI key.
 
 Safety model (the endpoint must not become a general LLM relay):
 - The browser never sends prompt text. A run is started with a brief id only;
@@ -12,6 +12,7 @@ Safety model (the endpoint must not become a general LLM relay):
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Any, Callable
@@ -28,7 +29,35 @@ MAX_QUERY_CHARS = 80
 MAX_QUESTIONS = 6
 MAX_QUESTION_CHARS = 260
 MAX_EXPLANATION_CHARS = 600
-BYOK_MODEL = "claude-opus-5-5"
+# Default model per provider for a visitor's own key; overridable per deploy (env) or per run (validated model id).
+BYOK_DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": "gpt-5"}
+BYOK_PROVIDER_LABELS = {"anthropic": "Anthropic", "openai": "OpenAI"}
+MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+BYOK_MODEL = BYOK_DEFAULT_MODELS["anthropic"]  # kept for older imports
+
+
+def detect_provider(key: str) -> str | None:
+    """Provider from the key format; None if it looks like neither. The key itself is never logged or stored."""
+    if len(key) > 300 or any(c.isspace() for c in key):
+        return None
+    if key.startswith("sk-ant-"):
+        return "anthropic"
+    if key.startswith("sk-"):
+        return "openai"  # sk-proj-..., sk-svcacct-..., legacy sk-...
+    return None
+
+
+def resolve_model(provider: str, requested: str | None = None) -> str:
+    """Visitor-chosen model id (validated) > BYOK_<PROVIDER>_MODEL env > built-in default."""
+    requested = (requested or "").strip()
+    if requested:
+        if not MODEL_ID_RE.fullmatch(requested):
+            raise ValueError("invalid model id")
+        return requested
+    env = os.environ.get(f"BYOK_{provider.upper()}_MODEL", "").strip()
+    if env and MODEL_ID_RE.fullmatch(env):
+        return env
+    return BYOK_DEFAULT_MODELS[provider]
 
 
 # --------------------------------------------------------------------------- gateway client
@@ -248,7 +277,7 @@ def decorate_matches(selected: list[dict[str, Any]], projects: list[dict[str, An
         p = rules.get_project(projects, m["project_id"])
         if not p:
             continue
-        covered = [c for c in caps if c in p.get("capabilities", [])]
+        covered = list(dict.fromkeys(c for c in caps if c in p.get("capabilities", [])))  # one chip per capability
         out.append({"project_id": p["id"], "title": p["title"], "score": None, "covered": covered,
                     "explanation": m["explanation"] or rules.explain_match(p, covered), "records": rules.record_links(p)})
     return out
@@ -283,9 +312,55 @@ BYOK_SYSTEM = (
 )
 
 
+OPENAI_TOOLS = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                                     "parameters": t["input_schema"]}} for t in TOOLS]
+
+
+def _exec_tool(name: str, args: Any, projects: list[dict[str, Any]], fetched: set[str],
+               trace: list[dict[str, Any]]) -> str:
+    """Runs one model-requested tool call. Only the two library tools exist; anything else is refused."""
+    args = args if isinstance(args, dict) else {}
+    if name == "search_projects":
+        q = str(args.get("query", ""))[:200]
+        out: Any = rules.search_projects(projects, q)
+        trace.append({"kind": "tool", "name": "search_projects", "by": "model", "args": {"query": q},
+                      "result": [f"{h['id']} ({h['score']})" for h in out] or "no hits"})
+    elif name == "get_project":
+        p = rules.get_project(projects, str(args.get("id", "")))
+        if p:
+            fetched.add(p["id"])
+        out = p or {"error": "not found"}
+        trace.append({"kind": "tool", "name": "get_project", "by": "model", "args": {"id": str(args.get("id", ""))[:20]},
+                      "result": p["title"] if p else "not found"})
+    else:
+        out = {"error": "unknown tool"}
+    return json.dumps(out)
+
+
+def _final_answer(text: str, fetched: set[str], trace: list[dict[str, Any]]) -> dict[str, Any]:
+    try:
+        ext = parse_extraction(text)
+    except BadModelOutput:  # requirements are optional in the final answer; matches are validated below
+        ext = {"requirements": [], "open_questions": []}
+    sel = parse_selection(text, fetched)
+    return {"requirements": ext["requirements"], "selection": sel,
+            "open_questions": sel["open_questions"] or ext["open_questions"], "trace": trace}
+
+
+def _timeout_guard(e: Exception) -> None:
+    if "timeout" in type(e).__name__.lower():
+        raise TimeoutError("model call exceeded the remaining time") from e
+
+
 def run_byok_agent(api_key: str, brief: dict[str, Any], projects: list[dict[str, Any]],
-                   create: Callable[..., Any] | None = None, max_turns: int = 8, deadline_s: float = 50) -> dict[str, Any]:
-    """Native tool-use loop with the visitor's own Anthropic key. The key is used for this call only."""
+                   create: Callable[..., Any] | None = None, max_turns: int = 8, deadline_s: float = 50,
+                   provider: str = "anthropic", model: str | None = None) -> dict[str, Any]:
+    """Native tool-use loop with the visitor's own key (Anthropic or OpenAI). The key is used for this call only."""
+    model = model or resolve_model(provider)
+    if provider == "openai":
+        return _run_openai(api_key, brief, projects, create, max_turns, deadline_s, model)
+    if provider != "anthropic":
+        raise ValueError("unknown provider")
     if create is None:
         import anthropic  # imported lazily: only this path needs the SDK
         client = anthropic.Anthropic(api_key=api_key, max_retries=0)
@@ -294,46 +369,66 @@ def run_byok_agent(api_key: str, brief: dict[str, Any], projects: list[dict[str,
     messages: list[dict[str, Any]] = [{"role": "user", "content": _brief_block(brief)}]
     trace: list[dict[str, Any]] = []
     fetched: set[str] = set()
+    extra = {"extra_body": {"output_config": {"effort": "low"}}} if model == BYOK_DEFAULT_MODELS["anthropic"] else {}
     for _ in range(max_turns):
         remaining = deadline_s - (time.monotonic() - start)
         if remaining < 1:
             raise TimeoutError("model did not finish within the time limit")
         try:
-            resp = create(model=BYOK_MODEL, max_tokens=4000, system=BYOK_SYSTEM, tools=TOOLS, messages=messages,
-                          extra_body={"output_config": {"effort": "low"}}, timeout=remaining)
+            resp = create(model=model, max_tokens=4000, system=BYOK_SYSTEM, tools=TOOLS, messages=messages,
+                          timeout=remaining, **extra)
         except Exception as e:
-            if "timeout" in type(e).__name__.lower():
-                raise TimeoutError("model call exceeded the remaining time") from e
+            _timeout_guard(e)
             raise
         content = [b.model_dump() if hasattr(b, "model_dump") else b for b in resp.content]
         messages.append({"role": "assistant", "content": content})
         if resp.stop_reason != "tool_use":
             text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
-            try:
-                ext = parse_extraction(text)
-            except BadModelOutput:  # requirements are optional in the final answer; matches are validated below
-                ext = {"requirements": [], "open_questions": []}
-            sel = parse_selection(text, fetched)
-            return {"requirements": ext["requirements"], "selection": sel,
-                    "open_questions": sel["open_questions"] or ext["open_questions"], "trace": trace}
+            return _final_answer(text, fetched, trace)
         results = []
         for b in content:
             if b.get("type") != "tool_use":
                 continue
-            args = b.get("input") or {}
-            if b["name"] == "search_projects":
-                out: Any = rules.search_projects(projects, str(args.get("query", ""))[:200])
-                trace.append({"kind": "tool", "name": "search_projects", "by": "model", "args": {"query": str(args.get("query", ""))[:200]},
-                              "result": [f"{h['id']} ({h['score']})" for h in out] or "no hits"})
-            elif b["name"] == "get_project":
-                p = rules.get_project(projects, str(args.get("id", "")))
-                if p:
-                    fetched.add(p["id"])
-                out = p or {"error": "not found"}
-                trace.append({"kind": "tool", "name": "get_project", "by": "model", "args": {"id": str(args.get("id", ""))[:20]},
-                              "result": p["title"] if p else "not found"})
-            else:
-                out = {"error": "unknown tool"}
-            results.append({"type": "tool_result", "tool_use_id": b["id"], "content": json.dumps(out)})
+            results.append({"type": "tool_result", "tool_use_id": b["id"],
+                            "content": _exec_tool(b["name"], b.get("input"), projects, fetched, trace)})
         messages.append({"role": "user", "content": results})
+    raise TimeoutError("model used too many turns")
+
+
+def _run_openai(api_key: str, brief: dict[str, Any], projects: list[dict[str, Any]], create: Callable[..., Any] | None,
+                max_turns: int, deadline_s: float, model: str) -> dict[str, Any]:
+    """Same loop on OpenAI Chat Completions function calling."""
+    if create is None:
+        import openai  # imported lazily: only this path needs the SDK
+        client = openai.OpenAI(api_key=api_key, max_retries=0)
+        create = client.chat.completions.create
+    start = time.monotonic()
+    messages: list[dict[str, Any]] = [{"role": "system", "content": BYOK_SYSTEM},
+                                      {"role": "user", "content": _brief_block(brief)}]
+    trace: list[dict[str, Any]] = []
+    fetched: set[str] = set()
+    for _ in range(max_turns):
+        remaining = deadline_s - (time.monotonic() - start)
+        if remaining < 1:
+            raise TimeoutError("model did not finish within the time limit")
+        try:
+            resp = create(model=model, messages=messages, tools=OPENAI_TOOLS, max_completion_tokens=4000, timeout=remaining)
+        except Exception as e:
+            _timeout_guard(e)
+            raise
+        msg = resp.choices[0].message
+        calls = list(getattr(msg, "tool_calls", None) or [])
+        if not calls:
+            return _final_answer(msg.content or "", fetched, trace)
+        messages.append({"role": "assistant", "content": msg.content,
+                         "tool_calls": [{"id": c.id, "type": "function",
+                                         "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                                        for c in calls]})
+        for c in calls:
+            try:
+                args = json.loads(c.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            messages.append({"role": "tool", "tool_call_id": c.id,
+                             "content": _exec_tool(c.function.name, args, projects, fetched, trace)})
     raise TimeoutError("model used too many turns")

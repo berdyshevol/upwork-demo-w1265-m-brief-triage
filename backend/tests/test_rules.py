@@ -69,3 +69,34 @@ def test_search_projects_and_get_project():
 def test_generic_only_overlap_is_not_a_match():
     b = {"title": "Login page", "description": "Users need a login and email notifications.", "budget": "", "deadline": ""}
     assert rules.run_rules_agent(b, PROJECTS)["matches"] == []
+
+
+def test_incidental_mention_does_not_force_a_weak_match():
+    # Review finding: a dealer portal that only mentions invoices once got "Ticketing marketplace" as evidence.
+    for text in ["Dealer portal: dealers log in, see their invoices and order history.",
+                 "A dealer portal where our dealers can download invoices and delivery notes and see order status."]:
+        r = rules.run_rules_agent({"title": "Dealer portal", "description": text, "budget": "", "deadline": ""}, PROJECTS)
+        assert r["matches"] == [], text
+        assert r["no_match_reason"].startswith("No relevant past project")
+
+
+def test_extra_invoice_mention_keeps_only_the_real_match():
+    b = dict(BRIEFS["BR-1002"])
+    b["description"] += " Dealers also download their invoices."
+    ids = [m["project_id"] for m in rules.run_rules_agent(b, PROJECTS)["matches"]]
+    assert ids == ["P-002"]
+
+
+def test_secondary_matches_are_not_far_weaker_than_the_best():
+    for b in BRIEFS.values():
+        ms = rules.run_rules_agent(b, PROJECTS)["matches"]
+        if ms:
+            best = max(m["score"] for m in ms)
+            assert all(m["score"] >= rules.MIN_RELATIVE_SCORE * best for m in ms)
+            assert all(m["score"] >= rules.MIN_MATCH_SCORE for m in ms)
+
+
+def test_match_chips_are_unique():
+    for b in BRIEFS.values():
+        for m in rules.run_rules_agent(b, PROJECTS)["matches"]:
+            assert len(m["covered"]) == len(set(m["covered"]))
