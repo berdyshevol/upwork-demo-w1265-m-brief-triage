@@ -22,6 +22,7 @@ def client(monkeypatch):
     with db.connect() as c, c.transaction():
         c.execute("delete from workspaces")  # cascades to briefs, reviews, runs
         c.execute("delete from usage_events")
+        c.execute("delete from byok_leases")
         db.seed_projects(c)
     with TestClient(app) as tc:
         tc.get("/api/session").raise_for_status()

@@ -246,9 +246,14 @@ def start_run(external_id: str, body: RunIn, request: Request,
                 raise HTTPException(429, str(e)) from e
         if run["status"] == "running" and (run["state"] or {}).get("phase") == "byok":
             # Committed above; the model loop runs with no transaction or row lock held.
-            outcome = runs.execute_byok(key, brief, projects)
+            try:
+                outcome = runs.execute_byok(key, brief, projects)
+            finally:
+                db.release_byok_lease(run["state"]["lease"])
             with conn.transaction():
                 current = db.get_run(conn, ws, run["id"], lock=True) or db.get_run(conn, ws, run["id"])
+                if current is None:  # the sandbox was reset while the model was working
+                    raise HTTPException(409, "This brief was reset while the agent was running. Run it again.")
                 run = runs.complete_byok(conn, current, brief, projects, outcome)
         return _jsonable(run)
 

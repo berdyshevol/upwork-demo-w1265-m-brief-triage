@@ -98,6 +98,13 @@ create table if not exists usage_events (
   at timestamptz not null default now()
 );
 create index if not exists usage_events_kind_at_idx on usage_events (kind, at);
+-- In-flight personal-key model calls. No foreign keys: a reset cannot free a slot early.
+create table if not exists byok_leases (
+  id bigserial primary key,
+  workspace_id uuid not null,
+  run_id bigint not null,
+  expires_at timestamptz not null
+);
 """
 
 _schema_ready = False  # per-process memo only; dropping it just re-runs idempotent DDL
@@ -194,13 +201,39 @@ def count_usage(conn: psycopg.Connection, kind: str, minutes: int, *, ws: str | 
     return conn.execute(q, args).fetchone()["n"]
 
 
-def running_byok(conn: psycopg.Connection, ws: str | None = None) -> int:
-    q = "select count(*) as n from runs where engine='byok' and status='running' and started_at > now() - interval '90 seconds'"
+def active_byok_leases(conn: psycopg.Connection, ws: str | None = None) -> int:
+    q = "select count(*) as n from byok_leases where expires_at > now()"
     args: tuple[Any, ...] = ()
     if ws:
         q += " and workspace_id=%s"
         args = (ws,)
     return conn.execute(q, args).fetchone()["n"]
+
+
+def add_byok_lease(conn: psycopg.Connection, ws: str, run_id: int, seconds: int) -> int:
+    return conn.execute("insert into byok_leases (workspace_id, run_id, expires_at) values (%s,%s, now() + make_interval(secs => %s)) returning id",
+                        (ws, run_id, seconds)).fetchone()["id"]
+
+
+def release_byok_lease(lease_id: int) -> None:
+    with connect() as conn, conn.transaction():
+        conn.execute("delete from byok_leases where id=%s or expires_at < now() - interval '1 hour'", (lease_id,))
+
+
+def reserve(kind: str, ws: str | None, ip: str, limits: list[tuple[int, dict[str, Any]]], minutes: int = 10) -> bool:
+    """Check-and-record one unit of a quota in its OWN short committed transaction (separate connection),
+    so the global advisory lock is never held across an outbound HTTP call. lock_timeout is a backstop."""
+    try:
+        with connect() as conn, conn.transaction():
+            conn.execute("set local lock_timeout = '3s'")
+            quota_lock(conn, f"quota:{kind}")
+            for limit, scope in limits:
+                if count_usage(conn, kind, minutes, **scope) >= limit:
+                    return False
+            record_usage(conn, kind, ws, ip)
+            return True
+    except psycopg.errors.LockNotAvailable:
+        return False
 
 
 def reset_workspace(conn: psycopg.Connection, ws: str) -> None:

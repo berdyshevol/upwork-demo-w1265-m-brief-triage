@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import uuid
@@ -69,7 +70,22 @@ def verify_import_key(token: str | None) -> str | None:
     return _verify("import", token)
 
 
+def trust_proxy_ip_header() -> bool:
+    """x-real-ip is only meaningful behind a proxy that overwrites it (Vercel's edge does)."""
+    return bool(os.environ.get("VERCEL")) or os.environ.get("TRUST_PROXY_IP_HEADER") == "1"
+
+
+def _valid_ip(value: str | None) -> str | None:
+    try:
+        return str(ipaddress.ip_address((value or "").strip()))
+    except ValueError:
+        return None
+
+
 def client_ip(headers, client_host: str | None) -> str:
-    """x-real-ip is set by Vercel's edge and cannot be overridden by the caller; x-forwarded-for can, so it is ignored."""
-    ip = (headers.get("x-real-ip") or "").strip() or (client_host or "unknown")
-    return ip[:64]
+    """Caller identity for rate limits. x-forwarded-for is never used (caller-controlled)."""
+    if trust_proxy_ip_header():
+        ip = _valid_ip(headers.get("x-real-ip"))
+        if ip:
+            return ip
+    return _valid_ip(client_host) or (client_host or "unknown")[:64]

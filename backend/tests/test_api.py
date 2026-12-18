@@ -229,12 +229,44 @@ def test_byok_run_holds_no_transaction_during_the_model_call(client, monkeypatch
     assert "sk-ant-test-key" not in json.dumps(run)
 
 
-def test_byok_concurrency_cap(client, monkeypatch):
+def test_byok_concurrency_cap_survives_reset(client):
     import psycopg
 
     from tests.conftest import TEST_DB
+    ws = client.get("/api/session").json()["import_key"].split(".")[0]
     with psycopg.connect(TEST_DB, autocommit=True) as c:
-        bid = c.execute("select b.id, b.workspace_id from briefs b limit 1").fetchone()
-        c.execute("insert into runs (brief_id, workspace_id, attempt, brief_revision, status, engine) values (%s,%s,99,1,'running','byok')", bid)
+        c.execute("insert into byok_leases (workspace_id, run_id, expires_at) values (%s, 1, now() + interval '1 minute')", (ws,))
+    client.post("/api/reset").raise_for_status()  # deleting runs must not free the slot
     r = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Anthropic-Key": "sk-ant-test-key"})
     assert r.status_code == 429
+
+
+def test_byok_lease_released_after_the_call(client, monkeypatch):
+    import psycopg
+
+    from tests.conftest import TEST_DB
+
+    def boom(*a, **k):
+        raise RuntimeError("provider down")
+    monkeypatch.setattr(llm, "run_byok_agent", boom)
+    run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Anthropic-Key": "sk-ant-test-key"}).json()
+    assert run["engine"] == "rules" and "RuntimeError" in run["engine_note"]
+    with psycopg.connect(TEST_DB) as c:
+        assert c.execute("select count(*) from byok_leases where expires_at > now()").fetchone()[0] == 0
+
+
+def test_global_quota_lock_is_not_held_during_the_gateway_call(client, monkeypatch):
+    import psycopg
+
+    from tests.conftest import TEST_DB
+    monkeypatch.setenv("DEMO_LLM_URL", "https://gateway.invalid/demo/ask")
+
+    def create(base, prompt, client=None):
+        with psycopg.connect(TEST_DB) as other, other.transaction():
+            other.execute("set local lock_timeout = '1s'")
+            other.execute("select pg_advisory_xact_lock(hashtext('quota:model_call'))")  # raises if still held
+            assert other.execute("select count(*) from usage_events where kind='model_call'").fetchone()[0] == 1  # committed
+        return "7"
+    monkeypatch.setattr(llm, "gateway_create", create)
+    run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}).json()
+    assert run["engine"] == "shared-model" and run["state"]["job"] == "7"

@@ -37,15 +37,12 @@ class QuotaExceeded(Exception):
     pass
 
 
-def model_call_allowed(conn, ws: str, ip: str) -> bool:
-    """Check-and-record one shared-model call under a global advisory lock (no race between instances)."""
-    db.quota_lock(conn, "quota:model_call")
-    if (db.count_usage(conn, "model_call", 10, ws=ws) >= MODEL_CALLS_PER_WS_10_MIN
-            or db.count_usage(conn, "model_call", 10, ip=ip) >= MODEL_CALLS_PER_IP_10_MIN
-            or db.count_usage(conn, "model_call", 10) >= MODEL_CALLS_GLOBAL_10_MIN):
-        return False
-    db.record_usage(conn, "model_call", ws, ip)
-    return True
+def model_call_allowed(ws: str, ip: str) -> bool:
+    return db.reserve("model_call", ws, ip, [
+        (MODEL_CALLS_PER_WS_10_MIN, {"ws": ws}),
+        (MODEL_CALLS_PER_IP_10_MIN, {"ip": ip}),
+        (MODEL_CALLS_GLOBAL_10_MIN, {}),
+    ])
 
 
 def gateway_base() -> str | None:
@@ -90,6 +87,7 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
               gateway_create: Callable[[str, str], str] | None = None) -> dict[str, Any]:
     """Creates the run. A BYOK run is only inserted here (phase 'byok'); the caller commits, runs the model
     outside any transaction (execute_byok) and stores the outcome in a new transaction (complete_byok)."""
+    conn.execute("set local lock_timeout = '5s'")
     db.quota_lock(conn, f"quota:run:{ws}")
     if db.count_usage(conn, "run", 10, ws=ws) >= RUNS_PER_WS_10_MIN:
         raise QuotaExceeded("Too many runs from this demo session in 10 minutes. Wait a little and try again.")
@@ -104,11 +102,12 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
 
     if byok:
         db.quota_lock(conn, "quota:byok")
-        if db.running_byok(conn) >= BYOK_CONCURRENT_GLOBAL or db.running_byok(conn, ws) >= BYOK_CONCURRENT_PER_WS:
+        if db.active_byok_leases(conn) >= BYOK_CONCURRENT_GLOBAL or db.active_byok_leases(conn, ws) >= BYOK_CONCURRENT_PER_WS:
             raise QuotaExceeded("Too many runs with a personal key are in progress. Try again in a minute.")
         db.record_usage(conn, "byok_run", ws, ip)
         run = db.insert_run(conn, ws, brief, engine="byok", simulate_timeout=False, retry_of=retry_of)
-        return db.update_run(conn, run["id"], state={"phase": "byok", "since": _now()},
+        lease = db.add_byok_lease(conn, ws, run["id"], BYOK_DEADLINE_S + 30)
+        return db.update_run(conn, run["id"], state={"phase": "byok", "since": _now(), "lease": lease},
                              engine_note=f"Your own Anthropic key, model {llm.BYOK_MODEL}, native tool use.")
 
     base = gateway_base()
@@ -117,7 +116,7 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
     if not use_model:
         note = "Rules engine selected." if engine_pref == "rules" else "Shared model is not configured on this deploy; rules engine used."
         return finish_with_rules(conn, run, brief, projects, note)
-    if not model_call_allowed(conn, ws, ip):
+    if not model_call_allowed(ws, ip):
         return finish_with_rules(conn, run, brief, projects, "Shared-model quota is used up for now; rules engine used.")
     create = gateway_create or llm.gateway_create
     try:
@@ -212,7 +211,7 @@ def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list
                       "no_match_reason": "No relevant past project: none of the searches returned a project above the relevance threshold.",
                       "questions": ext["open_questions"] or rules.open_questions(brief)}
             return _finish(conn, run, brief, result, trace)
-        if not model_call_allowed(conn, run_ws(run), ip):
+        if not model_call_allowed(run_ws(run), ip):
             return finish_with_rules(conn, run, brief, projects, "Shared-model quota used up at the matching step; rules engine used.", trace)
         create = gateway_create or llm.gateway_create
         try:

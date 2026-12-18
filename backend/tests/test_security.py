@@ -28,6 +28,11 @@ def test_cookie_secure_by_default(monkeypatch):
     assert security.cookie_secure() is False
 
 
-def test_x_forwarded_for_is_ignored():
-    assert security.client_ip({"x-forwarded-for": "1.2.3.4"}, "9.9.9.9") == "9.9.9.9"
+def test_ip_headers_trusted_only_behind_a_known_proxy(monkeypatch):
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("TRUST_PROXY_IP_HEADER", raising=False)
+    assert security.client_ip({"x-real-ip": "5.6.7.8", "x-forwarded-for": "1.2.3.4"}, "9.9.9.9") == "9.9.9.9"
+    monkeypatch.setenv("VERCEL", "1")
     assert security.client_ip({"x-real-ip": "5.6.7.8"}, "9.9.9.9") == "5.6.7.8"
+    assert security.client_ip({"x-real-ip": "not-an-ip; drop"}, "9.9.9.9") == "9.9.9.9"
+    assert security.client_ip({"x-forwarded-for": "1.2.3.4"}, "9.9.9.9") == "9.9.9.9"
