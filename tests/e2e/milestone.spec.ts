@@ -129,3 +129,20 @@ test("project library shows 12 fictional projects", async ({ page }) => {
   await page.goto("/#/scope");
   await expect(page.getByText("How this demo maps to your scope")).toBeVisible();
 });
+
+// Live-only, opt-in (spends shared-model quota): E2E_SHARED_MODEL=1 E2E_BASE_URL=... npx playwright test -g "shared model"
+test("shared model run: model-planned tool calls, validated matches", async ({ page }) => {
+  test.skip(!process.env.E2E_SHARED_MODEL, "opt-in: uses the shared model gateway");
+  test.setTimeout(150_000);
+  await page.goto("/#/?brief=BR-1001");
+  await page.getByTestId("run-agent").click();
+  await expect(page.getByTestId("trace")).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByTestId("engine-note")).toBeVisible();
+  const note = await page.getByTestId("engine-note").innerText();
+  if (note.includes("Shared model (no key")) {
+    await expect(page.getByTestId("trace")).toContainText("extract_requirements");
+    await expect(page.getByTestId("trace")).toContainText("select_matches");
+  }
+  await expect(page.getByTestId("trace")).toContainText("search_projects");
+  expect(await page.getByTestId("match").count()).toBeLessThanOrEqual(3);
+});

@@ -26,8 +26,8 @@ MAX_REQ_CHARS = 160
 MAX_QUERIES = 4
 MAX_QUERY_CHARS = 80
 MAX_QUESTIONS = 6
-MAX_QUESTION_CHARS = 220
-MAX_EXPLANATION_CHARS = 420
+MAX_QUESTION_CHARS = 260
+MAX_EXPLANATION_CHARS = 600
 BYOK_MODEL = "claude-opus-5-5"
 
 
@@ -106,7 +106,7 @@ def extraction_prompt(brief: dict[str, Any]) -> str:
         '"search_queries":["<query for search_projects>"],'
         '"open_questions":["<question the agency must ask before quoting>"]}\n'
         f"Limits: at most {MAX_REQ} requirements, {MAX_QUERIES} search queries (short keyword phrases), "
-        f"{MAX_QUESTIONS} open questions. Open questions are for information the brief leaves out that changes "
+        f"{MAX_QUESTIONS} open questions (one sentence each, under 200 characters). Open questions are for information the brief leaves out that changes "
         "the quote (e.g. billing is needed but no payment provider is named).\n\n" + _brief_block(brief)
     )
     return p[:MAX_PROMPT_CHARS]
@@ -127,6 +127,8 @@ def selection_prompt(brief: dict[str, Any], requirements: list[dict[str, str]], 
         "Pick AT MOST 3 projects from <candidates> (use their exact id). Only pick a project if it covers a "
         "substantial requirement, not just generic things like logins, emails or hosting. If none fits, return "
         "an empty list and explain why in no_match_reason. Do not force a match.\n"
+        "Each explanation: at most 2 sentences (under 450 characters), quoting the highlight that proves it. "
+        "Open questions: one sentence each, under 200 characters.\n"
         "Return ONLY one JSON object:\n"
         '{"matches":[{"project_id":"P-...","explanation":"<why this project is relevant, citing a highlight>"}],'
         '"no_match_reason":null,"open_questions":["..."]}\n\n'
