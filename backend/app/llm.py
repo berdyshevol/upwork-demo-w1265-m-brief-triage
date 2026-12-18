@@ -79,6 +79,11 @@ def gateway_poll(base: str, job_id: str, client: httpx.Client | None = None) -> 
 
 # --------------------------------------------------------------------------- prompts (server-built only)
 
+def _dump(obj: Any) -> str:
+    """JSON with < and > escaped, so stored text can never close or open a prompt delimiter tag."""
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def _brief_block(brief: dict[str, Any]) -> str:
     data = {
         "external_id": str(brief.get("external_id", ""))[:40],
@@ -87,7 +92,7 @@ def _brief_block(brief: dict[str, Any]) -> str:
         "deadline": str(brief.get("deadline", ""))[:80],
         "description": str(brief.get("description", ""))[:2000],
     }
-    return "<brief_data>\n" + json.dumps(data, ensure_ascii=False) + "\n</brief_data>"
+    return "<brief_data>\n" + _dump(data) + "\n</brief_data>"
 
 
 def extraction_prompt(brief: dict[str, Any]) -> str:
@@ -111,7 +116,7 @@ def _candidate_block(candidates: list[dict[str, Any]]) -> str:
     slim = [{"id": p["id"], "title": p["title"], "summary": p.get("summary", "")[:300],
              "capabilities": p.get("capabilities", []),
              "highlights": [h["text"][:200] for h in p.get("highlights", [])][:4]} for p in candidates]
-    return "<candidates>\n" + json.dumps(slim, ensure_ascii=False) + "\n</candidates>"
+    return "<candidates>\n" + _dump(slim) + "\n</candidates>"
 
 
 def selection_prompt(brief: dict[str, Any], requirements: list[dict[str, str]], candidates: list[dict[str, Any]]) -> str:
@@ -126,7 +131,7 @@ def selection_prompt(brief: dict[str, Any], requirements: list[dict[str, str]], 
         '{"matches":[{"project_id":"P-...","explanation":"<why this project is relevant, citing a highlight>"}],'
         '"no_match_reason":null,"open_questions":["..."]}\n\n'
         + _brief_block(brief)
-        + "\n<requirements>\n" + json.dumps([r["text"] for r in requirements], ensure_ascii=False) + "\n</requirements>\n"
+        + "\n<requirements>\n" + _dump([r["text"] for r in requirements]) + "\n</requirements>\n"
         + _candidate_block(candidates)
     )
     return p[:MAX_PROMPT_CHARS]
@@ -281,22 +286,31 @@ def run_byok_agent(api_key: str, brief: dict[str, Any], projects: list[dict[str,
     """Native tool-use loop with the visitor's own Anthropic key. The key is used for this call only."""
     if create is None:
         import anthropic  # imported lazily: only this path needs the SDK
-        client = anthropic.Anthropic(api_key=api_key, timeout=deadline_s, max_retries=0)
+        client = anthropic.Anthropic(api_key=api_key, max_retries=0)
         create = client.messages.create
     start = time.monotonic()
     messages: list[dict[str, Any]] = [{"role": "user", "content": _brief_block(brief)}]
     trace: list[dict[str, Any]] = []
     fetched: set[str] = set()
     for _ in range(max_turns):
-        if time.monotonic() - start > deadline_s:
+        remaining = deadline_s - (time.monotonic() - start)
+        if remaining < 1:
             raise TimeoutError("model did not finish within the time limit")
-        resp = create(model=BYOK_MODEL, max_tokens=4000, system=BYOK_SYSTEM, tools=TOOLS, messages=messages,
-                      extra_body={"output_config": {"effort": "low"}})
+        try:
+            resp = create(model=BYOK_MODEL, max_tokens=4000, system=BYOK_SYSTEM, tools=TOOLS, messages=messages,
+                          extra_body={"output_config": {"effort": "low"}}, timeout=remaining)
+        except Exception as e:
+            if "timeout" in type(e).__name__.lower():
+                raise TimeoutError("model call exceeded the remaining time") from e
+            raise
         content = [b.model_dump() if hasattr(b, "model_dump") else b for b in resp.content]
         messages.append({"role": "assistant", "content": content})
         if resp.stop_reason != "tool_use":
             text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
-            ext = parse_extraction(text) if '"requirements"' in text else {"requirements": [], "open_questions": []}
+            try:
+                ext = parse_extraction(text)
+            except BadModelOutput:  # requirements are optional in the final answer; matches are validated below
+                ext = {"requirements": [], "open_questions": []}
             sel = parse_selection(text, fetched)
             return {"requirements": ext["requirements"], "selection": sel,
                     "open_questions": sel["open_questions"] or ext["open_questions"], "trace": trace}

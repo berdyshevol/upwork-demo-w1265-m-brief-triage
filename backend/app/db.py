@@ -88,6 +88,16 @@ create table if not exists runs (
 );
 create index if not exists runs_brief_idx on runs (brief_id, id desc);
 create index if not exists runs_ws_time_idx on runs (workspace_id, started_at);
+-- Append-only usage log for quotas. Deliberately no foreign keys: deleting briefs,
+-- resetting or purging a workspace must not give its quota back.
+create table if not exists usage_events (
+  id bigserial primary key,
+  kind text not null,
+  workspace_id uuid,
+  ip text not null default '',
+  at timestamptz not null default now()
+);
+create index if not exists usage_events_kind_at_idx on usage_events (kind, at);
 """
 
 _schema_ready = False  # per-process memo only; dropping it just re-runs idempotent DDL
@@ -158,6 +168,39 @@ def workspace_exists(conn: psycopg.Connection, ws: str) -> bool:
 
 def purge_old_workspaces(conn: psycopg.Connection, days: int = 7) -> None:
     conn.execute("delete from workspaces where created_at < now() - make_interval(days => %s)", (days,))
+    conn.execute("delete from usage_events where at < now() - interval '2 days'")
+
+
+# --------------------------------------------------------------------------- quotas (append-only usage log)
+
+def quota_lock(conn: psycopg.Connection, key: str) -> None:
+    """Serialises check-then-record for one quota key until the transaction ends."""
+    conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (key,))
+
+
+def record_usage(conn: psycopg.Connection, kind: str, ws: str | None, ip: str) -> None:
+    conn.execute("insert into usage_events (kind, workspace_id, ip) values (%s,%s,%s)", (kind, ws, ip))
+
+
+def count_usage(conn: psycopg.Connection, kind: str, minutes: int, *, ws: str | None = None, ip: str | None = None) -> int:
+    q = "select count(*) as n from usage_events where kind=%s and at > now() - make_interval(mins => %s)"
+    args: list[Any] = [kind, minutes]
+    if ws is not None:
+        q += " and workspace_id=%s"
+        args.append(ws)
+    if ip is not None:
+        q += " and ip=%s"
+        args.append(ip)
+    return conn.execute(q, args).fetchone()["n"]
+
+
+def running_byok(conn: psycopg.Connection, ws: str | None = None) -> int:
+    q = "select count(*) as n from runs where engine='byok' and status='running' and started_at > now() - interval '90 seconds'"
+    args: tuple[Any, ...] = ()
+    if ws:
+        q += " and workspace_id=%s"
+        args = (ws,)
+    return conn.execute(q, args).fetchone()["n"]
 
 
 def reset_workspace(conn: psycopg.Connection, ws: str) -> None:
@@ -242,7 +285,7 @@ def save_review(conn: psycopg.Connection, brief_id: int, decision: str, question
 
 # --------------------------------------------------------------------------- runs
 
-RUN_COLS = "id, brief_id, attempt, brief_revision, status, engine, engine_note, simulate_timeout, state, result, trace, error, retry_of, started_at, finished_at"
+RUN_COLS = "id, brief_id, workspace_id, attempt, brief_revision, status, engine, engine_note, simulate_timeout, state, result, trace, error, retry_of, started_at, finished_at"
 
 
 def insert_run(conn: psycopg.Connection, ws: str, brief: dict[str, Any], *, engine: str, simulate_timeout: bool,
@@ -274,12 +317,3 @@ def get_run(conn: psycopg.Connection, ws: str, run_id: int, lock: bool = False) 
 
 def runs_for_brief(conn: psycopg.Connection, brief_id: int) -> list[dict[str, Any]]:
     return [dict(r) for r in conn.execute(f"select {RUN_COLS} from runs where brief_id=%s order by id desc limit 10", (brief_id,)).fetchall()]
-
-
-def recent_runs(conn: psycopg.Connection, ws: str, minutes: int, engine: str | None = None) -> int:
-    q = "select count(*) as n from runs where workspace_id=%s and started_at > now() - make_interval(mins => %s)"
-    args: tuple[Any, ...] = (ws, minutes)
-    if engine:
-        q += " and engine=%s"
-        args += (engine,)
-    return conn.execute(q, args).fetchone()["n"]

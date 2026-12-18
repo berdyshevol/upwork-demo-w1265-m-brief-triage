@@ -15,10 +15,13 @@ def client(monkeypatch):
     from app.main import app
 
     monkeypatch.setenv("DATABASE_URL", TEST_DB)
+    monkeypatch.setenv("DEMO_HANDLE_SECRET", "test-only-signing-secret-0123456789")
+    monkeypatch.setenv("COOKIE_SECURE", "0")
     monkeypatch.delenv("DEMO_LLM_URL", raising=False)
     db._schema_ready = False
     with db.connect() as c, c.transaction():
         c.execute("delete from workspaces")  # cascades to briefs, reviews, runs
+        c.execute("delete from usage_events")
         db.seed_projects(c)
     with TestClient(app) as tc:
         tc.get("/api/session").raise_for_status()

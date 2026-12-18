@@ -1,4 +1,4 @@
-# docker compose up --build  ->  http://localhost:8000
+# DEMO_HANDLE_SECRET=$(openssl rand -hex 32) docker compose up --build  ->  http://localhost:8000
 services:
   db:
     image: postgres:17
@@ -15,8 +15,11 @@ services:
     ports: ["8000:8000"]
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/brief_triage
-      # Optional: DEMO_LLM_URL (shared model gateway), DEMO_HANDLE_SECRET (cookie signing key)
-      DEMO_HANDLE_SECRET: change-me-in-production
+      # Required: a random signing key for the session cookie / import key (placeholders are rejected at startup).
+      DEMO_HANDLE_SECRET: ${DEMO_HANDLE_SECRET:?set DEMO_HANDLE_SECRET to a random value, e.g. openssl rand -hex 32}
+      # Plain http on localhost; behind HTTPS leave this unset (Secure cookies).
+      COOKIE_SECURE: "0"
+      # Optional: DEMO_LLM_URL (shared model gateway); unset = rules engine.
     depends_on:
       db: { condition: service_healthy }
 volumes:

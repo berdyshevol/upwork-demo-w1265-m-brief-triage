@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 
@@ -11,7 +12,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import db, importer, reviews, rules, runs, security
 
-app = FastAPI(title="Brief triage demo API", version="1.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    security.secret()  # fail fast on a missing / placeholder signing secret
+    yield
+
+
+app = FastAPI(title="Brief triage demo API", version="1.0", docs_url="/api/docs", openapi_url="/api/openapi.json",
+              lifespan=lifespan)
+
+WORKSPACES_PER_IP_HOUR = 60
+WORKSPACES_GLOBAL_DAY = 2000
+RESETS_PER_WS_10_MIN = 10
 
 COOKIE = "bt_ws"
 
@@ -28,7 +40,11 @@ def _jsonable(v: Any) -> Any:
 
 def _set_cookie(response: Response, ws: str) -> None:
     response.set_cookie(COOKIE, security.session_token(ws), httponly=True, samesite="lax", path="/",
-                        secure=bool(os.environ.get("VERCEL")), max_age=60 * 60 * 24 * 7)
+                        secure=security.cookie_secure(), max_age=60 * 60 * 24 * 7)
+
+
+def _ip(request: Request) -> str:
+    return security.client_ip(request.headers, request.client.host if request.client else None)
 
 
 def _workspace(request: Request) -> str:
@@ -70,6 +86,12 @@ def session(request: Request, response: Response) -> dict[str, Any]:
     ws = security.verify_session(request.cookies.get(COOKIE))
     with db.connect() as conn, conn.transaction():
         if not ws or not db.workspace_exists(conn, ws):
+            ip = _ip(request)
+            db.quota_lock(conn, "quota:workspace")
+            if (db.count_usage(conn, "workspace", 60, ip=ip) >= WORKSPACES_PER_IP_HOUR
+                    or db.count_usage(conn, "workspace", 60 * 24) >= WORKSPACES_GLOBAL_DAY):
+                raise HTTPException(429, "Too many new demo sessions from this network. Try again later.")
+            db.record_usage(conn, "workspace", None, ip)
             ws = security.new_workspace()
             db.purge_old_workspaces(conn)
             db.ensure_workspace(conn, ws)
@@ -83,6 +105,10 @@ def session(request: Request, response: Response) -> dict[str, Any]:
 def reset(request: Request) -> dict[str, Any]:
     ws = _workspace(request)
     with db.connect() as conn, conn.transaction():
+        db.quota_lock(conn, f"quota:reset:{ws}")
+        if db.count_usage(conn, "reset", 10, ws=ws) >= RESETS_PER_WS_10_MIN:
+            raise HTTPException(429, "Too many resets. Try again in a few minutes.")
+        db.record_usage(conn, "reset", ws, _ip(request))
         db.reset_workspace(conn, ws)
         _seed_workspace(conn, ws)
         return {"ok": True}
@@ -207,16 +233,23 @@ def start_run(external_id: str, body: RunIn, request: Request,
     key = (x_anthropic_key or "").strip() or None
     if key and (len(key) > 300 or not key.startswith("sk-ant-")):
         raise HTTPException(400, "That does not look like an Anthropic API key.")
-    with db.connect() as conn, conn.transaction():
-        brief = db.get_brief(conn, ws, external_id, lock=True)
-        if not brief:
-            raise HTTPException(404, "Brief not found")
-        projects = db.list_projects(conn)
-        try:
-            run = runs.start_run(conn, ws, brief, projects, engine_pref=body.engine,
-                                 simulate_timeout=body.simulate_timeout, retry_of=body.retry_of, byok_key=key)
-        except PermissionError as e:
-            raise HTTPException(429, str(e)) from e
+    with db.connect() as conn:
+        with conn.transaction():
+            brief = db.get_brief(conn, ws, external_id, lock=True)
+            if not brief:
+                raise HTTPException(404, "Brief not found")
+            projects = db.list_projects(conn)
+            try:
+                run = runs.start_run(conn, ws, brief, projects, engine_pref=body.engine, simulate_timeout=body.simulate_timeout,
+                                     retry_of=body.retry_of, byok=bool(key) and not body.simulate_timeout, ip=_ip(request))
+            except runs.QuotaExceeded as e:
+                raise HTTPException(429, str(e)) from e
+        if run["status"] == "running" and (run["state"] or {}).get("phase") == "byok":
+            # Committed above; the model loop runs with no transaction or row lock held.
+            outcome = runs.execute_byok(key, brief, projects)
+            with conn.transaction():
+                current = db.get_run(conn, ws, run["id"], lock=True) or db.get_run(conn, ws, run["id"])
+                run = runs.complete_byok(conn, current, brief, projects, outcome)
         return _jsonable(run)
 
 
@@ -231,7 +264,7 @@ def advance(run_id: int, request: Request) -> dict[str, Any]:
                 raise HTTPException(404, "Run not found")
             return _jsonable(run)
         brief = conn.execute("select * from briefs where id=%s", (run["brief_id"],)).fetchone()
-        return _jsonable(runs.advance_run(conn, run, dict(brief), db.list_projects(conn)))
+        return _jsonable(runs.advance_run(conn, run, dict(brief), db.list_projects(conn), ip=_ip(request)))
 
 
 # --------------------------------------------------------------------------- library
@@ -256,6 +289,11 @@ def health() -> dict[str, Any]:
     with db.connect() as conn:
         n = conn.execute("select count(*) as n from projects").fetchone()["n"]
     return {"ok": True, "projects": n}
+
+
+@app.exception_handler(security.ConfigError)
+def config_error(_req: Request, exc: security.ConfigError) -> JSONResponse:
+    return JSONResponse({"detail": "Server is not configured: " + str(exc)}, status_code=503)
 
 
 @app.exception_handler(RuntimeError)

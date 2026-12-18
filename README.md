@@ -52,7 +52,7 @@ project ids the tools actually returned. Anything else falls back to the rules e
 ## Run locally
 
 ```bash
-docker compose up --build          # app + Postgres on http://localhost:8000
+DEMO_HANDLE_SECRET=$(openssl rand -hex 32) docker compose up --build    # app + Postgres on http://localhost:8000
 ```
 
 Without Docker:
@@ -60,12 +60,18 @@ Without Docker:
 ```bash
 uv venv .venv && uv pip install -p .venv/bin/python -r backend/requirements-dev.txt
 npm install
-DATABASE_URL=postgresql://... npm run api      # FastAPI on :8000
+DATABASE_URL=postgresql://... DEMO_HANDLE_SECRET=$(openssl rand -hex 32) COOKIE_SECURE=0 npm run api   # FastAPI on :8000
 npm run dev                                    # Vite on :5173, proxies /api
 ```
 
-Environment: `DATABASE_URL` (required), `DEMO_HANDLE_SECRET` (signing key for the sandbox cookie / import key),
+Environment: `DATABASE_URL` (required), `DEMO_HANDLE_SECRET` (required, random, 16+ chars: signing key for the sandbox
+cookie / import key; missing or placeholder values fail closed), `COOKIE_SECURE=0` only for plain-http local runs,
 `DEMO_LLM_URL` (optional shared model gateway; unset = rules engine).
+
+Abuse limits (counted in an append-only `usage_events` table, so deleting or resetting data never restores quota):
+shared-model calls per sandbox / per IP / globally per 10 minutes, runs per sandbox, resets per sandbox, new sandboxes
+per IP per hour and per day, and at most one personal-key run per sandbox (four globally) at a time. A personal-key
+model loop runs outside any database transaction, with the remaining time budget as each call's timeout.
 
 ## Tests
 

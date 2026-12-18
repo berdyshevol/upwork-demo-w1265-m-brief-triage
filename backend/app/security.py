@@ -1,9 +1,10 @@
-"""Signed workspace tokens.
+"""Signed workspace tokens + request identity.
 
 The browser holds `bt_ws=<uuid>.<hmac>` (httpOnly). The REST import uses a
 separate import key `<uuid>.<hmac('import:'+uuid)>`, so the curl example can be
 shown without exposing the session cookie. DEMO_HANDLE_SECRET is a signing key
-for these checks only, not a credential for any service.
+for these checks only, not a credential for any service. It is required: a
+missing, short or placeholder secret fails closed (HTTP 503), never falls back.
 """
 from __future__ import annotations
 
@@ -14,15 +15,25 @@ import re
 import uuid
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+MIN_SECRET_LEN = 16
+PLACEHOLDERS = ("change-me", "changeme", "secret", "password", "example", "placeholder", "xxx")
+
+
+class ConfigError(RuntimeError):
+    pass
 
 
 def secret() -> bytes:
-    s = os.environ.get("DEMO_HANDLE_SECRET")
-    if not s:
-        if os.environ.get("VERCEL"):
-            raise RuntimeError("DEMO_HANDLE_SECRET is not set")
-        s = "local-dev-only-secret"
+    s = os.environ.get("DEMO_HANDLE_SECRET", "")
+    low = s.lower()
+    if len(s) < MIN_SECRET_LEN or any(low.startswith(p) for p in PLACEHOLDERS):
+        raise ConfigError("DEMO_HANDLE_SECRET must be a random value of at least 16 characters")
     return s.encode()
+
+
+def cookie_secure() -> bool:
+    """Secure cookies unless explicitly disabled for plain-http local runs (COOKIE_SECURE=0)."""
+    return os.environ.get("COOKIE_SECURE", "1") != "0"
 
 
 def _sig(label: str, ws: str) -> str:
@@ -56,3 +67,9 @@ def verify_session(token: str | None) -> str | None:
 
 def verify_import_key(token: str | None) -> str | None:
     return _verify("import", token)
+
+
+def client_ip(headers, client_host: str | None) -> str:
+    """x-real-ip is set by Vercel's edge and cannot be overridden by the caller; x-forwarded-for can, so it is ignored."""
+    ip = (headers.get("x-real-ip") or "").strip() or (client_host or "unknown")
+    return ip[:64]

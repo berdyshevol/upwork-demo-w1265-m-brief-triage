@@ -22,8 +22,30 @@ from . import db, llm, reviews, rules
 
 SIMULATED_TIMEOUT_S = 4
 STEP_TIMEOUT_S = 100
-GATEWAY_RUNS_PER_10_MIN = 6
-RUNS_PER_10_MIN = 40
+BYOK_DEADLINE_S = 50
+
+# Quotas, counted from the append-only usage_events table (see db.py).
+RUNS_PER_WS_10_MIN = 40
+MODEL_CALLS_PER_WS_10_MIN = 8      # one gateway job = one call; a full model run is two calls
+MODEL_CALLS_PER_IP_10_MIN = 12
+MODEL_CALLS_GLOBAL_10_MIN = 40
+BYOK_CONCURRENT_GLOBAL = 4
+BYOK_CONCURRENT_PER_WS = 1
+
+
+class QuotaExceeded(Exception):
+    pass
+
+
+def model_call_allowed(conn, ws: str, ip: str) -> bool:
+    """Check-and-record one shared-model call under a global advisory lock (no race between instances)."""
+    db.quota_lock(conn, "quota:model_call")
+    if (db.count_usage(conn, "model_call", 10, ws=ws) >= MODEL_CALLS_PER_WS_10_MIN
+            or db.count_usage(conn, "model_call", 10, ip=ip) >= MODEL_CALLS_PER_IP_10_MIN
+            or db.count_usage(conn, "model_call", 10) >= MODEL_CALLS_GLOBAL_10_MIN):
+        return False
+    db.record_usage(conn, "model_call", ws, ip)
+    return True
 
 
 def gateway_base() -> str | None:
@@ -64,11 +86,14 @@ def finish_with_rules(conn, run, brief, projects, note: str, prior_trace: list |
 
 
 def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any]], *, engine_pref: str,
-              simulate_timeout: bool, retry_of: int | None, byok_key: str | None,
-              gateway_create: Callable[[str, str], str] | None = None,
-              byok_runner: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
-    if db.recent_runs(conn, ws, 10) >= RUNS_PER_10_MIN:
-        raise PermissionError("Too many runs from this demo session in 10 minutes. Wait a little and try again.")
+              simulate_timeout: bool, retry_of: int | None, byok: bool = False, ip: str = "unknown",
+              gateway_create: Callable[[str, str], str] | None = None) -> dict[str, Any]:
+    """Creates the run. A BYOK run is only inserted here (phase 'byok'); the caller commits, runs the model
+    outside any transaction (execute_byok) and stores the outcome in a new transaction (complete_byok)."""
+    db.quota_lock(conn, f"quota:run:{ws}")
+    if db.count_usage(conn, "run", 10, ws=ws) >= RUNS_PER_WS_10_MIN:
+        raise QuotaExceeded("Too many runs from this demo session in 10 minutes. Wait a little and try again.")
+    db.record_usage(conn, "run", ws, ip)
 
     if simulate_timeout:
         run = db.insert_run(conn, ws, brief, engine="shared-model", simulate_timeout=True, retry_of=retry_of)
@@ -77,23 +102,14 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
         return db.update_run(conn, run["id"], state={"phase": "simulated", "deadline": _now() + SIMULATED_TIMEOUT_S},
                              trace=trace, engine_note="Timeout simulation is on for this run.")
 
-    if byok_key:
+    if byok:
+        db.quota_lock(conn, "quota:byok")
+        if db.running_byok(conn) >= BYOK_CONCURRENT_GLOBAL or db.running_byok(conn, ws) >= BYOK_CONCURRENT_PER_WS:
+            raise QuotaExceeded("Too many runs with a personal key are in progress. Try again in a minute.")
+        db.record_usage(conn, "byok_run", ws, ip)
         run = db.insert_run(conn, ws, brief, engine="byok", simulate_timeout=False, retry_of=retry_of)
-        runner = byok_runner or llm.run_byok_agent
-        try:
-            out = runner(byok_key, brief, projects)
-        except TimeoutError as e:
-            return _fail(conn, run, f"AI service timed out: {e}", [])
-        except llm.BadModelOutput as e:
-            return finish_with_rules(conn, run, brief, projects, f"Your model's answer was rejected ({e}); rules engine result shown.")
-        except Exception as e:  # provider errors (bad key, quota) -> labelled fallback, the key is never echoed
-            return finish_with_rules(conn, run, brief, projects, f"Your Anthropic key call failed ({type(e).__name__}); rules engine result shown.")
-        reqs = out["requirements"] or rules.extract_requirements(brief)
-        matches = llm.decorate_matches(out["selection"]["matches"], projects, reqs)
-        result = {"requirements": reqs, "matches": matches,
-                  "no_match_reason": None if matches else (out["selection"]["no_match_reason"] or "No relevant past project."),
-                  "questions": out["open_questions"] or rules.open_questions(brief)}
-        return _finish(conn, run, brief, result, out["trace"], note=f"Your own Anthropic key, model {llm.BYOK_MODEL}, native tool use.")
+        return db.update_run(conn, run["id"], state={"phase": "byok", "since": _now()},
+                             engine_note=f"Your own Anthropic key, model {llm.BYOK_MODEL}, native tool use.")
 
     base = gateway_base()
     use_model = engine_pref == "auto" and base is not None
@@ -101,8 +117,8 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
     if not use_model:
         note = "Rules engine selected." if engine_pref == "rules" else "Shared model is not configured on this deploy; rules engine used."
         return finish_with_rules(conn, run, brief, projects, note)
-    if db.recent_runs(conn, ws, 10, engine="shared-model") > GATEWAY_RUNS_PER_10_MIN:
-        return finish_with_rules(conn, run, brief, projects, "Shared-model quota for this session is used up for now; rules engine used.")
+    if not model_call_allowed(conn, ws, ip):
+        return finish_with_rules(conn, run, brief, projects, "Shared-model quota is used up for now; rules engine used.")
     create = gateway_create or llm.gateway_create
     try:
         job = create(base, llm.extraction_prompt(brief))
@@ -114,7 +130,39 @@ def start_run(conn, ws: str, brief: dict[str, Any], projects: list[dict[str, Any
                          engine_note="Shared model (no key needed).")
 
 
-def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list[dict[str, Any]], *,
+def execute_byok(key: str, brief: dict[str, Any], projects: list[dict[str, Any]],
+                 runner: Callable[..., dict[str, Any]] | None = None) -> tuple[str, Any]:
+    """Runs the model loop. Must be called OUTSIDE a database transaction. Never raises; never echoes the key."""
+    try:
+        return "ok", (runner or llm.run_byok_agent)(key, brief, projects, deadline_s=BYOK_DEADLINE_S)
+    except TimeoutError as e:
+        return "timeout", str(e)
+    except llm.BadModelOutput as e:
+        return "bad", str(e)
+    except Exception as e:  # provider errors (bad key, quota)
+        return "error", type(e).__name__
+
+
+def complete_byok(conn, run: dict[str, Any], brief: dict[str, Any], projects: list[dict[str, Any]],
+                  outcome: tuple[str, Any]) -> dict[str, Any]:
+    if run["status"] != "running":
+        return run
+    kind, out = outcome
+    if kind == "timeout":
+        return _fail(conn, run, f"AI service timed out: {out}. Retry the run; your edits are kept.", [])
+    if kind == "bad":
+        return finish_with_rules(conn, run, brief, projects, f"Your model's answer was rejected ({out}); rules engine result shown.")
+    if kind == "error":
+        return finish_with_rules(conn, run, brief, projects, f"Your Anthropic key call failed ({out}); rules engine result shown.")
+    reqs = out["requirements"] or rules.extract_requirements(brief)
+    matches = llm.decorate_matches(out["selection"]["matches"], projects, reqs)
+    result = {"requirements": reqs, "matches": matches,
+              "no_match_reason": None if matches else (out["selection"]["no_match_reason"] or "No relevant past project."),
+              "questions": out["open_questions"] or rules.open_questions(brief)}
+    return _finish(conn, run, brief, result, out["trace"])
+
+
+def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list[dict[str, Any]], *, ip: str = "unknown",
                 gateway_poll: Callable[[str, str], tuple[str, str | None]] | None = None,
                 gateway_create: Callable[[str, str], str] | None = None, now: float | None = None) -> dict[str, Any]:
     if run["status"] != "running":
@@ -130,6 +178,11 @@ def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list
         trace[-1] = {**trace[-1], "result": f"no response within {SIMULATED_TIMEOUT_S} s"}
         return _fail(conn, run, f"AI service timed out after {SIMULATED_TIMEOUT_S} s (simulated). "
                                 "Nothing was lost: retry the run, your questions and decision stay as they are.", trace)
+
+    if phase == "byok":  # finished by the request that started it; only a crashed request leaves it here
+        if now - st["since"] > BYOK_DEADLINE_S + 30:
+            return _fail(conn, run, "AI service timed out (no result from the model call). Retry the run; your edits are kept.", trace)
+        return run
 
     base = gateway_base()
     if not base:
@@ -159,6 +212,8 @@ def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list
                       "no_match_reason": "No relevant past project: none of the searches returned a project above the relevance threshold.",
                       "questions": ext["open_questions"] or rules.open_questions(brief)}
             return _finish(conn, run, brief, result, trace)
+        if not model_call_allowed(conn, run_ws(run), ip):
+            return finish_with_rules(conn, run, brief, projects, "Shared-model quota used up at the matching step; rules engine used.", trace)
         create = gateway_create or llm.gateway_create
         try:
             job = create(base, llm.selection_prompt(brief, ext["requirements"], candidates))
@@ -184,6 +239,10 @@ def advance_run(conn, run: dict[str, Any], brief: dict[str, Any], projects: list
         return _finish(conn, run, brief, result, trace)
 
     return _fail(conn, run, "Unknown run state.", trace)
+
+
+def run_ws(run: dict[str, Any]) -> str:
+    return str(run["workspace_id"])
 
 
 def iso(dt: Any) -> Any:

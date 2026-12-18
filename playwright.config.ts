@@ -19,7 +19,7 @@ export default defineConfig({
   webServer: live
     ? undefined
     : [
-        { command: `DATABASE_URL=${db} .venv/bin/uvicorn app.main:app --app-dir backend --port 8000`, port: 8000, reuseExistingServer: true },
+        { command: `DATABASE_URL=${db} DEMO_HANDLE_SECRET=e2e-local-signing-secret-0123456789 COOKIE_SECURE=0 .venv/bin/uvicorn app.main:app --app-dir backend --port 8000`, port: 8000, reuseExistingServer: true },
         { command: "npm run build && npx vite preview --port 4173 --strictPort", port: 4173, reuseExistingServer: true, timeout: 120_000 },
       ],
 });

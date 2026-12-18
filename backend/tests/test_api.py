@@ -159,3 +159,82 @@ def test_library_endpoints(client):
     assert len(client.get("/api/projects").json()) == 12
     assert client.get("/api/projects/P-004").json()["title"].startswith("Help-centre")
     assert client.get("/api/projects/P-404").status_code == 404
+
+
+def _gateway(monkeypatch, answers=None):
+    monkeypatch.setenv("DEMO_LLM_URL", "https://gateway.invalid/demo/ask")
+    calls = []
+    monkeypatch.setattr(llm, "gateway_create", lambda base, prompt, client=None: calls.append(prompt) or str(len(calls)))
+    monkeypatch.setattr(llm, "gateway_poll", lambda base, job, client=None: ("running", None))
+    return calls
+
+
+def test_model_quota_per_workspace_is_not_restored_by_reset(client, monkeypatch):
+    calls = _gateway(monkeypatch)
+    for _ in range(runs.MODEL_CALLS_PER_WS_10_MIN):
+        assert client.post("/api/briefs/BR-1002/runs", json={"engine": "auto"}).json()["engine"] == "shared-model"
+    client.post("/api/reset").raise_for_status()  # deletes briefs and runs: must not give quota back
+    run = client.post("/api/briefs/BR-1002/runs", json={"engine": "auto"}).json()
+    assert run["engine"] == "rules" and "quota" in run["engine_note"]
+    assert len(calls) == runs.MODEL_CALLS_PER_WS_10_MIN
+
+
+def test_model_quota_per_ip_spans_workspaces(client, monkeypatch):
+    calls = _gateway(monkeypatch)
+    clients = [client] + [client.__class__(client.app) for _ in range(2)]
+    for c in clients[1:]:
+        c.get("/api/session")
+    made = 0
+    for c in clients:
+        for _ in range(runs.MODEL_CALLS_PER_WS_10_MIN):
+            if c.post("/api/briefs/BR-1004/runs", json={"engine": "auto"}).json()["engine"] == "shared-model":
+                made += 1
+    assert made == runs.MODEL_CALLS_PER_IP_10_MIN == len(calls)
+
+
+def test_new_workspaces_are_throttled_per_ip(client, monkeypatch):
+    from app import main
+    monkeypatch.setattr(main, "WORKSPACES_PER_IP_HOUR", 3)
+    codes = [client.__class__(client.app).get("/api/session").status_code for _ in range(4)]
+    assert codes.count(429) >= 1
+
+
+def test_reset_is_rate_limited(client, monkeypatch):
+    from app import main
+    monkeypatch.setattr(main, "RESETS_PER_WS_10_MIN", 2)
+    codes = [client.post("/api/reset").status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+
+
+def test_byok_run_holds_no_transaction_during_the_model_call(client, monkeypatch):
+    import psycopg
+
+    from tests.conftest import TEST_DB
+
+    def fake_agent(key, brief, projects, deadline_s=50):
+        assert key == "sk-ant-test-key"
+        with psycopg.connect(TEST_DB, autocommit=True) as other:  # would block if the request still held the row lock
+            other.execute("set lock_timeout = '1s'")
+            other.execute("select 1 from briefs where id=%s for update", (brief["id"],))
+            n = other.execute("select count(*) from runs where brief_id=%s and engine='byok' and status='running'", (brief["id"],)).fetchone()[0]
+            assert n == 1  # the run row was committed before the call
+        return {"requirements": [{"text": "billing", "capability": "billing"}],
+                "selection": {"matches": [{"project_id": "P-001", "explanation": "dunning"}], "no_match_reason": None, "open_questions": []},
+                "open_questions": ["Which provider?"], "trace": [{"kind": "tool", "name": "get_project", "by": "model", "args": {"id": "P-001"}, "result": "x"}]}
+
+    monkeypatch.setattr(llm, "run_byok_agent", fake_agent)
+    run = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Anthropic-Key": "sk-ant-test-key"}).json()
+    assert run["status"] == "done" and run["engine"] == "byok"
+    assert run["result"]["matches"][0]["project_id"] == "P-001"
+    assert "sk-ant-test-key" not in json.dumps(run)
+
+
+def test_byok_concurrency_cap(client, monkeypatch):
+    import psycopg
+
+    from tests.conftest import TEST_DB
+    with psycopg.connect(TEST_DB, autocommit=True) as c:
+        bid = c.execute("select b.id, b.workspace_id from briefs b limit 1").fetchone()
+        c.execute("insert into runs (brief_id, workspace_id, attempt, brief_revision, status, engine) values (%s,%s,99,1,'running','byok')", bid)
+    r = client.post("/api/briefs/BR-1001/runs", json={"engine": "auto"}, headers={"X-Anthropic-Key": "sk-ant-test-key"})
+    assert r.status_code == 429
